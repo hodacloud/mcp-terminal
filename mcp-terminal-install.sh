@@ -1,131 +1,147 @@
 #!/bin/bash
 # ======================================================
-# MCP Terminal Auto Installer
-# Gives AI assistants (Claude, ChatGPT, Cursor, ...) live terminal
-# access to this server through MCP - no SSH needed.
+# MCP Terminal v2 - Installer & Manager
+# Gives AI assistants (Claude, ChatGPT, Cursor, Gemini, ...) live terminal
+# access and token-based file transfer on this server - no SSH needed.
 # Author: hodacloud.com
 # ======================================================
 
-set -e
-
+VERSION="2.0.0"
+SELF_URL="https://raw.githubusercontent.com/hodacloud/mcp-terminal/refs/heads/main/mcp-terminal-install.sh"
 INSTALL_DIR=/opt/mcp-terminal
 ENV_FILE=$INSTALL_DIR/.env
-SERVICE_NAME=mcp-terminal
-INTERNAL_PORT=8765
+LOG_FILE=/var/log/mcp-terminal.log
+CLI=/usr/local/bin/mcp-terminal
+ALL_SERVICES="mcp-terminal mcp-files"
 
-ok()   { echo -e "\033[1;32m✔ $1\033[0m"; }
-err()  { echo -e "\033[1;31m✘ $1\033[0m"; }
-step() { echo -e "\n\033[1;36m[Step $1] $2\033[0m"; }
-
-# -------------------------------
-# Step 1: Check root privileges
-# -------------------------------
-step 1 "Checking root privileges..."
-if [ "$EUID" -ne 0 ]; then
-  err "Please run this script as root (sudo)."
-  exit 1
-fi
-ok "Root privileges confirmed"
+ok()    { echo -e "\033[1;32m✔ $1\033[0m"; }
+err()   { echo -e "\033[1;31m✘ $1\033[0m"; }
+warn()  { echo -e "\033[1;33m⚠ $1\033[0m"; }
+step()  { echo -e "\n\033[1;36m[Step] $1\033[0m"; }
+title() { echo -e "\n\033[1;35m$1\033[0m"; }
+pause() { echo; read -rp "Press Enter to return to the menu..." _; }
 
 # -------------------------------
-# Step 2: Install requirements
+# config helpers (.env)
 # -------------------------------
-step 2 "Installing requirements (python3, tmux, curl, openssl)..."
-if command -v apt-get &> /dev/null; then
-  PKG="apt"
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y
-  apt-get install -y python3 tmux curl openssl lsof
-elif command -v dnf &> /dev/null; then
-  PKG="dnf"
-  dnf install -y python3 tmux curl openssl lsof
-elif command -v yum &> /dev/null; then
-  PKG="yum"
-  yum install -y python3 tmux curl openssl lsof
-else
-  err "Unsupported OS (apt, dnf or yum is required)."
-  exit 1
-fi
+get_env() { [ -f "$ENV_FILE" ] && grep "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
+set_env() {
+  mkdir -p "$INSTALL_DIR"; touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  if grep -q "^$1=" "$ENV_FILE"; then sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"; else echo "$1=$2" >> "$ENV_FILE"; fi
+}
+del_env() { [ -f "$ENV_FILE" ] && sed -i "/^$1=/d" "$ENV_FILE"; }
+new_key() { openssl rand -hex 32; }
 
-if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)'; then
-  err "Python 3.7 or newer is required."
-  exit 1
-fi
-python3 --version
-tmux -V
-ok "Requirements installed"
+svc_label() {
+  case "$1" in
+    mcp-terminal) echo "MCP Terminal  (AI live terminal + monitoring)" ;;
+    mcp-files)    echo "File Transfer (token-based upload / download)" ;;
+  esac
+}
+svc_port() { if [ "$1" = "mcp-files" ]; then get_env FILES_PORT; else get_env MCP_PORT; fi; }
+is_installed() { [ -f "/etc/systemd/system/$1.service" ]; }
+any_installed() { for s in $ALL_SERVICES; do is_installed "$s" && return 0; done; return 1; }
+svc_state() {
+  if ! is_installed "$1"; then echo -e "\033[0;90mnot installed\033[0m"
+  elif systemctl is-active --quiet "$1"; then echo -e "\033[1;32mrunning\033[0m"
+  elif systemctl is-enabled --quiet "$1" 2>/dev/null; then echo -e "\033[1;31menabled but not running\033[0m"
+  else echo -e "\033[1;33mdisabled\033[0m"; fi
+}
 
-# -------------------------------
-# Step 3: Get domain from user
-# -------------------------------
-step 3 "Getting domain name..."
-OLD_DOMAIN=""
-if [ -f "$ENV_FILE" ]; then
-  OLD_DOMAIN=$(grep '^MCP_DOMAIN=' "$ENV_FILE" | cut -d= -f2- || true)
-fi
-echo "A domain/subdomain with SSL is recommended (required for Claude.ai / ChatGPT connectors)."
-echo "Leave it empty to run on the server IP without SSL (works for Claude Code, Cursor, ...)."
-read -p "Enter your domain (example: mcp.example.com)${OLD_DOMAIN:+ [$OLD_DOMAIN]}: " DOMAIN
-DOMAIN=${DOMAIN:-$OLD_DOMAIN}
-DOMAIN=$(echo "$DOMAIN" | sed -e 's#^https\?://##' -e 's#/.*$##' | tr -d ' ')
+domain() { get_env MCP_DOMAIN; }
+public_base() { # $1 = service
+  local d; d=$(domain)
+  if [ -n "$d" ]; then echo "https://$d"; else echo "http://$(get_env PUBLIC_HOST):$(svc_port "$1")"; fi
+}
 
-if [ -n "$DOMAIN" ]; then
-  MCP_HOST=127.0.0.1
-  MCP_PORT=$INTERNAL_PORT
-  PUBLIC_BASE="https://$DOMAIN"
-  ok "Domain: $DOMAIN (HTTPS + Nginx)"
-else
-  read -p "Port to listen on [8765]: " MCP_PORT
-  MCP_PORT=${MCP_PORT:-8765}
-  if ! [[ "$MCP_PORT" =~ ^[0-9]+$ ]]; then
-    err "Invalid port"
-    exit 1
+# migrate v1 config (no PUBLIC_HOST)
+migrate_config() {
+  [ -f "$ENV_FILE" ] || return
+  if [ -z "$(get_env PUBLIC_HOST)" ] && [ -z "$(domain)" ]; then
+    local b; b=$(get_env MCP_PUBLIC_BASE)
+    if [ -n "$b" ]; then
+      b=${b#*://}; b=${b%%/*}; b=${b%%:*}
+      set_env PUBLIC_HOST "$b"
+    fi
   fi
-  MCP_HOST=0.0.0.0
-  PUBLIC_IP=$(curl -s4 --max-time 8 https://api.ipify.org || true)
-  [ -z "$PUBLIC_IP" ] && PUBLIC_IP=$(hostname -I | awk '{print $1}')
-  PUBLIC_BASE="http://$PUBLIC_IP:$MCP_PORT"
-  echo -e "\033[1;33m⚠ No domain: traffic will NOT be encrypted. Use a domain for production.\033[0m"
-  ok "Using $PUBLIC_BASE"
-fi
+  [ -n "$(get_env MCP_DOMAIN)" ] || grep -q '^MCP_DOMAIN=' "$ENV_FILE" || set_env MCP_DOMAIN ""
+}
 
 # -------------------------------
-# Step 4: Create installation directory & files
+# requirements & files
 # -------------------------------
-step 4 "Creating installation directory $INSTALL_DIR..."
-mkdir -p "$INSTALL_DIR"
-chmod 700 "$INSTALL_DIR"
+detect_pkg() {
+  if command -v apt-get &> /dev/null; then PKG=apt
+  elif command -v dnf &> /dev/null; then PKG=dnf
+  elif command -v yum &> /dev/null; then PKG=yum
+  else PKG=""; fi
+}
 
-cat > "$INSTALL_DIR/mcp_terminal.py" <<'MCP_PY_EOF'
+pkg_install() {
+  if [ "$PKG" = "apt" ]; then DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+  else $PKG install -y "$@"; fi
+}
+
+install_requirements() {
+  step "Installing requirements (python3, tmux, curl, openssl)..."
+  detect_pkg
+  if [ -z "$PKG" ]; then err "Unsupported OS (apt, dnf or yum is required)."; return 1; fi
+  [ "$PKG" = "apt" ] && apt-get update -y
+  pkg_install python3 tmux curl openssl lsof || { err "Package installation failed"; return 1; }
+  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)'; then
+    err "Python 3.7 or newer is required."; return 1
+  fi
+  ok "Requirements installed ($(python3 --version), $(tmux -V))"
+}
+
+write_server_files() {
+  mkdir -p "$INSTALL_DIR"; chmod 700 "$INSTALL_DIR"
+  cat > "$INSTALL_DIR/mcp_terminal.py" <<'MCP_PY_EOF'
 #!/usr/bin/env python3
 # ======================================================
-# HodaCloud MCP Terminal
-# A dependency-free MCP server (Streamable HTTP) that lets AI assistants
-# run commands and drive live terminal sessions (tmux) on this server.
+# HodaCloud MCP Terminal v2
+#   mode "mcp"   : MCP server (Streamable HTTP) - AI live terminal, monitoring, files
+#   mode "files" : token-based HTTP file transfer (upload / download / browse)
+# Dependency-free (Python 3.7+ standard library only).
 # Author: hodacloud.com
 # ======================================================
+import base64
 import datetime
+import hashlib
 import hmac
+import html
 import json
+import mimetypes
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
-import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, parse_qs
 
-VERSION = "1.0.0"
-TOKEN = os.environ.get("MCP_TOKEN", "").strip()
-HOST = os.environ.get("MCP_HOST", "127.0.0.1")
-PORT = int(os.environ.get("MCP_PORT", "8765"))
+VERSION = "2.0.0"
+
+MCP_TOKEN = os.environ.get("MCP_TOKEN", "").strip()
+MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
+MCP_PORT = int(os.environ.get("MCP_PORT", "8765") or 8765)
+
+FILES_TOKEN = os.environ.get("FILES_TOKEN", "").strip()
+FILES_HOST = os.environ.get("FILES_HOST", "127.0.0.1")
+FILES_PORT = int(os.environ.get("FILES_PORT", "8766") or 8766)
+FILES_ROOT = os.environ.get("FILES_ROOT", "/") or "/"
+FILES_PUBLIC_BASE = os.environ.get("FILES_PUBLIC_BASE", "").rstrip("/")
+
 LOG_FILE = os.environ.get("MCP_LOG_FILE", "/var/log/mcp-terminal.log")
 DEFAULT_CWD = os.environ.get("MCP_DEFAULT_CWD", "/root")
 MAX_OUTPUT = int(os.environ.get("MCP_MAX_OUTPUT", "60000"))
 TMUX_CONF = os.environ.get("MCP_TMUX_CONF", "/opt/mcp-terminal/tmux.conf")
 SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+CHUNK = 1024 * 1024
 
 INSTRUCTIONS = (
     "You are connected to a live Linux server as root. "
@@ -133,7 +149,10 @@ INSTRUCTIONS = (
     "Use the terminal_* tools for interactive or long-running work (installers, editors, top, tail -f, "
     "servers): terminal_send types into a persistent tmux session and returns the screen, terminal_read "
     "shows the current output. A human may be watching the same tmux session live. "
-    "Be careful: commands run with full root privileges."
+    "File transfer: download_file / upload_file move small files directly through MCP (base64); "
+    "share_file creates a temporary download link and upload_link a temporary upload URL for big files "
+    "(requires the File Transfer service). To fetch a file from the internet onto the server use "
+    "run_command with curl/wget. Be careful: commands run with full root privileges."
 )
 
 _log_lock = threading.Lock()
@@ -169,6 +188,17 @@ def clamp(value, lo, hi, default):
     return max(lo, min(hi, value))
 
 
+def token_eq(candidate, token):
+    return bool(token) and hmac.compare_digest(candidate.encode(), token.encode())
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
 class ToolError(Exception):
     pass
 
@@ -176,16 +206,47 @@ class ToolError(Exception):
 def child_env():
     env = os.environ.copy()
     for k in list(env):
-        if k.startswith("MCP_"):
+        if k.startswith("MCP_") or k.startswith("FILES_"):
             env.pop(k)
     env.setdefault("HOME", "/root")
     env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin")
     return env
 
 
-# ------------------------------------------------------
-# Tool: run_command
-# ------------------------------------------------------
+# ======================================================
+# Signed links (shared by MCP tools and the files server)
+# ======================================================
+def norm_rel(rel):
+    rel = rel.replace("\\", "/")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    return "/".join(parts)
+
+
+def sign(method, exp, rel):
+    msg = ("%s\n%d\n%s" % (method, exp, norm_rel(rel))).encode("utf-8")
+    return hmac.new(FILES_TOKEN.encode(), msg, hashlib.sha256).hexdigest()[:40]
+
+
+def rel_from_abs(path):
+    root = os.path.realpath(FILES_ROOT)
+    full = os.path.realpath(path)
+    if not (full == root or full.startswith(root.rstrip(os.sep) + os.sep)):
+        raise ToolError("path is outside the File Transfer root (%s)" % FILES_ROOT)
+    return norm_rel(os.path.relpath(full, root))
+
+
+def signed_url(method, path, minutes):
+    if not FILES_TOKEN or not FILES_PUBLIC_BASE:
+        raise ToolError("File Transfer service is not installed/enabled. Install it from the mcp-terminal menu "
+                        "(or use download_file / upload_file for small files).")
+    rel = rel_from_abs(path)
+    exp = int(time.time() + minutes * 60)
+    return "%s/files/s/%d/%s/%s" % (FILES_PUBLIC_BASE, exp, sign(method, exp, rel), quote(rel)), exp
+
+
+# ======================================================
+# MCP tools
+# ======================================================
 def tool_run_command(a):
     cmd = a.get("command")
     if not cmd or not isinstance(cmd, str):
@@ -224,9 +285,6 @@ def tool_run_command(a):
     return clip("\n".join(parts)), (p.returncode != 0)
 
 
-# ------------------------------------------------------
-# tmux helpers (live terminal sessions)
-# ------------------------------------------------------
 def tmux(*args):
     base = ["tmux"]
     if os.path.isfile(TMUX_CONF):
@@ -268,16 +326,14 @@ def capture(name, lines=80):
     code, out, err = tmux("capture-pane", "-p", "-J", "-t", "=" + name + ":", "-S", "-%d" % lines)
     if code != 0:
         raise ToolError("could not read session: %s" % err.strip())
-    out = out.rstrip()
-    out_lines = out.split("\n")
-    return "\n".join(out_lines[-lines:])
+    return "\n".join(out.rstrip().split("\n")[-lines:])
 
 
 def tool_terminal_open(a):
     name = session_name(a)
     created = ensure_session(name, a.get("cwd"))
     status = "created new session" if created else "session already exists"
-    return "%s '%s' (watch live on the server: tmux attach -t %s)\n--- screen ---\n%s" % (
+    return "%s '%s' (watch live on the server: mcp-terminal watch %s)\n--- screen ---\n%s" % (
         status, name, name, capture(name, 40)), False
 
 
@@ -302,9 +358,8 @@ def tool_terminal_send(a):
         if not re.match(r"^[A-Za-z0-9_\-]{1,20}$", k):
             raise ToolError("invalid key: %s" % k)
         tmux("send-keys", "-t", target, k)
-    if text and enter:
+    if enter and (text or not keys):
         tmux("send-keys", "-t", target, "Enter")
-    # wait until the screen settles (or max wait)
     deadline = time.time() + wait
     last, stable_since = None, time.time()
     time.sleep(min(0.4, wait))
@@ -341,9 +396,6 @@ def tool_terminal_close(a):
     return "session '%s' closed" % name, False
 
 
-# ------------------------------------------------------
-# Monitoring & files
-# ------------------------------------------------------
 STATUS_SCRIPT = r"""
 echo "== host ==";   hostname; uname -sr; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")
 echo; echo "== uptime / load =="; uptime
@@ -395,6 +447,64 @@ def tool_write_file(a):
     return "%s %d bytes to %s" % ("appended" if a.get("append") else "wrote", len(content.encode("utf-8")), path), False
 
 
+def tool_download_file(a):
+    path = a.get("path")
+    if not path or not os.path.isfile(path):
+        raise ToolError("file not found: %s" % path)
+    limit = int(clamp(a.get("max_mb", 8), 0.1, 20, 8) * 1024 * 1024)
+    size = os.path.getsize(path)
+    if size > limit:
+        raise ToolError("file is %s (limit %s). Use share_file to get a download link instead."
+                        % (human_size(size), human_size(limit)))
+    with open(path, "rb") as f:
+        data = f.read()
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    b64 = base64.b64encode(data).decode()
+    info = "file: %s\nsize: %d bytes\nmime: %s\nsha256: %s" % (path, size, mime, hashlib.sha256(data).hexdigest())
+    if mime.startswith("image/") and size <= 5 * 1024 * 1024:
+        return [{"type": "text", "text": info}, {"type": "image", "data": b64, "mimeType": mime}], False
+    return [{"type": "text", "text": info + "\nencoding: base64\n--- content ---\n" + b64}], False
+
+
+def tool_upload_file(a):
+    path = a.get("path")
+    data = a.get("content_base64")
+    if not path or data is None:
+        raise ToolError("'path' and 'content_base64' are required")
+    try:
+        raw = base64.b64decode(data, validate=False)
+    except Exception as e:
+        raise ToolError("invalid base64: %s" % e)
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(path, "ab" if a.get("append") else "wb") as f:
+        f.write(raw)
+    return "saved %d bytes to %s (sha256 %s)" % (len(raw), path, hashlib.sha256(raw).hexdigest()), False
+
+
+def tool_share_file(a):
+    path = a.get("path")
+    if not path or not os.path.isfile(path):
+        raise ToolError("file not found: %s" % path)
+    minutes = clamp(a.get("minutes", 60), 1, 10080, 60)
+    url, exp = signed_url("GET", path, minutes)
+    return ("download link (valid until %s, %s):\n%s\n\nexample: curl -L -o '%s' '%s'"
+            % (datetime.datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M"),
+               human_size(os.path.getsize(path)), url, os.path.basename(path), url)), False
+
+
+def tool_upload_link(a):
+    path = a.get("path")
+    if not path:
+        raise ToolError("'path' (destination on the server) is required")
+    minutes = clamp(a.get("minutes", 60), 1, 10080, 60)
+    url, exp = signed_url("PUT", path, minutes)
+    return ("upload URL for %s (valid until %s). Send the file body with HTTP PUT:\n%s\n\n"
+            "example: curl -T ./local-file '%s'"
+            % (path, datetime.datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M"), url, url)), False
+
+
 def S(props, required=None):
     s = {"type": "object", "properties": props}
     if required:
@@ -414,7 +524,7 @@ TOOLS = [
                       ["command"]),
      "fn": tool_run_command},
     {"name": "terminal_open",
-     "description": "Open (or reuse) a persistent live terminal session (tmux). A human can watch it with 'tmux attach -t <session>'.",
+     "description": "Open (or reuse) a persistent live terminal session (tmux). A human can watch it with 'mcp-terminal watch <session>'.",
      "inputSchema": S({"session": SESSION_PROP, "cwd": {"type": "string", "description": "Start directory"}}),
      "fn": tool_terminal_open},
     {"name": "terminal_send",
@@ -460,14 +570,42 @@ TOOLS = [
                        "append": {"type": "boolean", "description": "Append instead of overwrite"}},
                       ["path", "content"]),
      "fn": tool_write_file},
+    {"name": "download_file",
+     "description": "Download a file (any type, up to 20 MB) from the server to you, returned as base64 "
+                    "(images are also returned as images). For bigger files use share_file.",
+     "inputSchema": S({"path": {"type": "string", "description": "Absolute path on the server"},
+                       "max_mb": {"type": "number", "description": "Size limit in MB (default 8, max 20)"}},
+                      ["path"]),
+     "fn": tool_download_file},
+    {"name": "upload_file",
+     "description": "Upload a file (any type) to the server from base64 content. For big files use upload_link.",
+     "inputSchema": S({"path": {"type": "string", "description": "Destination absolute path on the server"},
+                       "content_base64": {"type": "string", "description": "File content, base64-encoded"},
+                       "append": {"type": "boolean", "description": "Append instead of overwrite (for chunked uploads)"}},
+                      ["path", "content_base64"]),
+     "fn": tool_upload_file},
+    {"name": "share_file",
+     "description": "Create a temporary, token-signed HTTP download link for a file on the server (no password needed). "
+                    "Requires the File Transfer service.",
+     "inputSchema": S({"path": {"type": "string", "description": "Absolute path of the file"},
+                       "minutes": {"type": "number", "description": "Link lifetime in minutes (default 60, max 10080)"}},
+                      ["path"]),
+     "fn": tool_share_file},
+    {"name": "upload_link",
+     "description": "Create a temporary, token-signed HTTP PUT URL to upload a (big) file to the given server path "
+                    "(e.g. curl -T file URL). Requires the File Transfer service.",
+     "inputSchema": S({"path": {"type": "string", "description": "Destination absolute path on the server"},
+                       "minutes": {"type": "number", "description": "Link lifetime in minutes (default 60, max 10080)"}},
+                      ["path"]),
+     "fn": tool_upload_link},
 ]
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 TOOL_LIST = [{k: v for k, v in t.items() if k != "fn"} for t in TOOLS]
 
 
-# ------------------------------------------------------
+# ======================================================
 # JSON-RPC / MCP
-# ------------------------------------------------------
+# ======================================================
 def rpc_result(mid, result):
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
@@ -478,13 +616,12 @@ def rpc_error(mid, code, message):
 
 def handle_message(msg, ip):
     if not isinstance(msg, dict) or "method" not in msg:
-        return None  # response or garbage from client -> nothing to answer
+        return None
     method = msg.get("method")
     mid = msg.get("id")
-    is_notification = "id" not in msg
     params = msg.get("params") or {}
-    if is_notification:
-        return None
+    if "id" not in msg:
+        return None  # notification
     try:
         if method == "initialize":
             requested = params.get("protocolVersion")
@@ -510,24 +647,25 @@ def handle_message(msg, ip):
             tool = TOOL_MAP.get(name)
             if not tool:
                 return rpc_error(mid, -32602, "Unknown tool: %s" % name)
-            audit(ip, name, args if name != "write_file" else {"path": args.get("path"), "append": args.get("append")})
+            logged = dict(args)
+            for big in ("content", "content_base64"):
+                if big in logged:
+                    logged[big] = "<%d chars>" % len(str(logged[big]))
+            audit(ip, name, logged)
             try:
-                text, is_error = tool["fn"](args)
+                out, is_error = tool["fn"](args)
             except ToolError as e:
-                text, is_error = "Error: %s" % e, True
+                out, is_error = "Error: %s" % e, True
             except Exception as e:
-                text, is_error = "Error: %s: %s" % (type(e).__name__, e), True
-            return rpc_result(mid, {"content": [{"type": "text", "text": text}], "isError": bool(is_error)})
+                out, is_error = "Error: %s: %s" % (type(e).__name__, e), True
+            content = out if isinstance(out, list) else [{"type": "text", "text": out}]
+            return rpc_result(mid, {"content": content, "isError": bool(is_error)})
         return rpc_error(mid, -32601, "Method not found: %s" % method)
     except Exception as e:
         return rpc_error(mid, -32603, "Internal error: %s" % e)
 
 
-def token_ok(candidate):
-    return bool(TOKEN) and hmac.compare_digest(candidate.encode(), TOKEN.encode())
-
-
-class Handler(BaseHTTPRequestHandler):
+class BaseHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "hodacloud-mcp-terminal/" + VERSION
     sys_version = ""
@@ -539,27 +677,12 @@ class Handler(BaseHTTPRequestHandler):
         return (self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
                 or self.client_address[0])
 
-    def route(self):
-        """Returns 'health', 'mcp' (authorized), 'unauthorized' or 'notfound'."""
-        parts = [p for p in self.path.split("?", 1)[0].split("/") if p]
-        if parts == ["health"]:
-            return "health"
-        auth = self.headers.get("Authorization", "")
-        if parts == ["mcp"]:
-            if auth[:7].lower() == "bearer " and token_ok(auth[7:].strip()):
-                return "mcp"
-            return "unauthorized"
-        # key in URL:  /<KEY>/mcp  or  /<KEY>
-        if 1 <= len(parts) <= 2 and (len(parts) == 1 or parts[1] == "mcp") and token_ok(parts[0]):
-            return "mcp"
-        return "notfound"
-
     def cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers",
-                         "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
-        self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+                         "Authorization, Content-Type, Accept, Range, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
+        self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id, Content-Range, Content-Disposition")
 
     def reply(self, code, body=b"", ctype="application/json", extra=None):
         if isinstance(body, (dict, list)):
@@ -574,8 +697,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        if body:
+        if body and self.command != "HEAD":
             self.wfile.write(body)
+
+    def drain(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if 0 < n < 10 * 1024 * 1024:
+            self.rfile.read(n)
+        elif n:
+            self.close_connection = True
+
+    def do_OPTIONS(self):
+        self.reply(204)
+
+
+class MCPHandler(BaseHandler):
+    def route(self):
+        parts = [p for p in self.path.split("?", 1)[0].split("/") if p]
+        if parts == ["health"]:
+            return "health"
+        auth = self.headers.get("Authorization", "")
+        if parts == ["mcp"]:
+            if auth[:7].lower() == "bearer " and token_eq(auth[7:].strip(), MCP_TOKEN):
+                return "mcp"
+            return "unauthorized"
+        if 1 <= len(parts) <= 2 and (len(parts) == 1 or parts[1] == "mcp") and token_eq(parts[0], MCP_TOKEN):
+            return "mcp"
+        return "notfound"
 
     def deny(self, r):
         if r == "unauthorized":
@@ -583,16 +731,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(404, {"error": "not found"})
 
-    def do_OPTIONS(self):
-        self.reply(204)
-
     def do_GET(self):
         r = self.route()
         if r == "health":
             return self.reply(200, "ok", "text/plain")
         if r != "mcp":
             return self.deny(r)
-        # No server-initiated SSE stream in this stateless server.
         self.reply(405, {"error": "use POST"}, extra={"Allow": "POST"})
 
     def do_DELETE(self):
@@ -604,13 +748,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         r = self.route()
         if r != "mcp":
-            # drain body
-            n = int(self.headers.get("Content-Length") or 0)
-            if 0 < n < 10 * 1024 * 1024:
-                self.rfile.read(n)
+            self.drain()
             return self.deny(r)
         n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0 or n > 20 * 1024 * 1024:
+        if n <= 0 or n > 40 * 1024 * 1024:
             return self.reply(400, rpc_error(None, -32700, "invalid body size"))
         try:
             payload = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -626,13 +767,293 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, res)
 
 
+# ======================================================
+# File Transfer server (token-based, no password)
+#   /files/<KEY>/<path>                 GET (download / list), PUT (upload), DELETE, POST ?mkdir=1
+#   /files/s/<exp>/<sig>/<path>         signed temporary GET or PUT link
+# ======================================================
+PAGE_CSS = """
+:root{--bg:#f6f7fb;--card:#fff;--fg:#1d2433;--muted:#6b7385;--line:#e4e7ef;--acc:#5B3DF5}
+@media (prefers-color-scheme:dark){:root{--bg:#11131a;--card:#191c25;--fg:#e8eaf0;--muted:#9097a8;--line:#2a2e3a;--acc:#8b74ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,Segoe UI,sans-serif}
+.w{max-width:960px;margin:0 auto;padding:24px 16px}h1{font-size:20px;margin:0 0 4px}.p{color:var(--muted);word-break:break-all;margin-bottom:16px}
+.c{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+table{width:100%;border-collapse:collapse}td{padding:10px 12px;border-top:1px solid var(--line);white-space:nowrap}
+tr:first-child td{border-top:0}td.n{white-space:normal;word-break:break-all;width:100%}a{color:var(--acc);text-decoration:none}
+.m{color:var(--muted);font-size:13px}button,.b{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer}
+.x{background:transparent;color:#d33;padding:2px 8px}.bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center}
+#drop{border:2px dashed var(--line);border-radius:12px;padding:18px;text-align:center;color:var(--muted);margin-bottom:12px}
+#drop.on{border-color:var(--acc);color:var(--acc)}progress{width:100%}
+"""
+
+PAGE_JS = """
+const base=location.pathname.endsWith('/')?location.pathname:location.pathname+'/';
+function up(files){const list=[...files];let i=0;const st=document.getElementById('st'),pr=document.getElementById('pr');
+ const next=()=>{if(i>=list.length){location.reload();return}const f=list[i++];const x=new XMLHttpRequest();
+  x.open('PUT',base+encodeURIComponent(f.name));x.upload.onprogress=e=>{pr.max=e.total;pr.value=e.loaded;
+  st.textContent=f.name+' '+Math.round(100*e.loaded/e.total)+'%'};x.onload=next;x.onerror=()=>alert('upload failed: '+f.name);x.send(f)};next()}
+function del(n){if(confirm('Delete '+n+' ?'))fetch(base+encodeURIComponent(n)+'?recursive=1',{method:'DELETE'}).then(()=>location.reload())}
+function mk(){const n=prompt('New folder name');if(n)fetch(base+encodeURIComponent(n)+'?mkdir=1',{method:'POST'}).then(()=>location.reload())}
+const d=document.getElementById('drop');['dragover','dragenter'].forEach(e=>d.addEventListener(e,v=>{v.preventDefault();d.classList.add('on')}));
+['dragleave','drop'].forEach(e=>d.addEventListener(e,v=>{v.preventDefault();d.classList.remove('on')}));d.addEventListener('drop',v=>up(v.dataTransfer.files));
+"""
+
+
+def body_chunks(h):
+    te = (h.headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        while True:
+            line = h.rfile.readline()
+            if not line:
+                raise IOError("unexpected end of body")
+            size = int(line.split(b";")[0].strip() or b"0", 16)
+            if size == 0:
+                while h.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                return
+            remaining = size
+            while remaining:
+                chunk = h.rfile.read(min(remaining, CHUNK))
+                if not chunk:
+                    raise IOError("unexpected end of body")
+                remaining -= len(chunk)
+                yield chunk
+            h.rfile.readline()
+    else:
+        n = int(h.headers.get("Content-Length") or 0)
+        while n > 0:
+            chunk = h.rfile.read(min(n, CHUNK))
+            if not chunk:
+                raise IOError("unexpected end of body")
+            n -= len(chunk)
+            yield chunk
+
+
+class FilesHandler(BaseHandler):
+    def parse(self):
+        """-> (kind, rel, query) ; kind: health | key | signed-GET | signed-PUT | bad"""
+        raw, _, qs = self.path.partition("?")
+        query = {k: v[-1] for k, v in parse_qs(qs).items()}
+        if raw == "/health":
+            return "health", "", query
+        if not raw.startswith("/files/"):
+            return "bad", "", query
+        rest = raw[len("/files/"):]
+        m = re.match(r"^s/(\d+)/([0-9a-f]{40})/(.*)$", rest)
+        if m:
+            exp, sig, rel = int(m.group(1)), m.group(2), norm_rel(unquote(m.group(3)))
+            if exp < time.time() or not FILES_TOKEN:
+                return "expired", rel, query
+            for method in ("GET", "PUT"):
+                if hmac.compare_digest(sig, sign(method, exp, rel)):
+                    return "signed-" + method, rel, query
+            return "bad", rel, query
+        key, _, rel = rest.partition("/")
+        if token_eq(key, FILES_TOKEN):
+            return "key", norm_rel(unquote(rel)), query
+        return "bad", "", query
+
+    def resolve(self, rel):
+        root = os.path.realpath(FILES_ROOT)
+        full = os.path.realpath(os.path.join(root, rel))
+        if not (full == root or full.startswith(root.rstrip(os.sep) + os.sep)):
+            return None
+        return full
+
+    def fail(self, code, msg):
+        self.reply(code, {"error": msg})
+
+    def gate(self, allowed):
+        kind, rel, q = self.parse()
+        if kind == "health":
+            self.reply(200, "ok", "text/plain")
+            return None
+        if kind == "expired":
+            self.drain()
+            self.fail(410, "link expired")
+            return None
+        if kind not in allowed:
+            self.drain()
+            self.fail(404 if kind == "bad" else 403, "not found" if kind == "bad" else "forbidden")
+            return None
+        full = self.resolve(rel)
+        if full is None:
+            self.drain()
+            self.fail(403, "outside root")
+            return None
+        return kind, rel, q, full
+
+    # ---------- download / list ----------
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        g = self.gate(("key", "signed-GET"))
+        if not g:
+            return
+        kind, rel, q, full = g
+        if os.path.isdir(full):
+            if kind != "key":
+                return self.fail(403, "directory listing needs the key")
+            return self.listing(rel, full, q)
+        if not os.path.isfile(full):
+            return self.fail(404, "file not found")
+        audit(self.client_ip(), "files:download", {"path": full, "via": kind})
+        self.send_file(full, q)
+
+    def send_file(self, full, q):
+        size = os.path.getsize(full)
+        start, end, code = 0, size - 1, 200
+        m = re.match(r"^bytes=(\d*)-(\d*)$", self.headers.get("Range") or "")
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start >= size or start > end:
+                return self.reply(416, extra={"Content-Range": "bytes */%d" % size})
+            code = 206
+        name = os.path.basename(full)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        disp = "inline" if q.get("inline") else "attachment"
+        self.send_response(code)
+        self.cors()
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Disposition", "%s; filename*=UTF-8''%s" % (disp, quote(name)))
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(full, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(CHUNK, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    def listing(self, rel, full, q):
+        entries = []
+        try:
+            names = sorted(os.listdir(full), key=lambda n: (not os.path.isdir(os.path.join(full, n)), n.lower()))
+        except OSError as e:
+            return self.fail(403, str(e))
+        for n in names:
+            p = os.path.join(full, n)
+            try:
+                st = os.stat(p)
+                entries.append({"name": n, "dir": os.path.isdir(p), "size": st.st_size, "mtime": int(st.st_mtime)})
+            except OSError:
+                pass
+        if "text/html" not in (self.headers.get("Accept") or "") or q.get("json"):
+            return self.reply(200, {"path": "/" + rel, "entries": entries})
+        base = self.path.partition("?")[0]
+        if not base.endswith("/"):
+            return self.reply(301, extra={"Location": base + "/"})
+        rows = []
+        if rel:
+            rows.append('<tr><td class="n" colspan="4"><a href="../">⬑ ..</a></td></tr>')
+        for e in entries:
+            href = quote(e["name"]) + ("/" if e["dir"] else "")
+            label = html.escape(e["name"]) + ("/" if e["dir"] else "")
+            size = "" if e["dir"] else human_size(e["size"])
+            date = datetime.datetime.fromtimestamp(e["mtime"]).strftime("%Y-%m-%d %H:%M")
+            icon = "📁" if e["dir"] else "📄"
+            rows.append('<tr><td class="n">%s <a href="%s">%s</a></td><td class="m">%s</td><td class="m">%s</td>'
+                        '<td><button class="x" onclick="del(%s)">✕</button></td></tr>'
+                        % (icon, href, label, size, date, html.escape(json.dumps(e["name"]), quote=True)))
+        page = ("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>Files</title><style>%s</style></head><body><div class='w'><h1>File Transfer</h1>"
+                "<div class='p'>%s : /%s</div>"
+                "<div class='bar'><label class='b'>Upload files<input type='file' multiple hidden onchange='up(this.files)'></label>"
+                "<button onclick='mk()'>New folder</button><span id='st' class='m'></span></div>"
+                "<div id='drop'>Drop files here to upload<br><progress id='pr' value='0' max='1'></progress></div>"
+                "<div class='c'><table>%s</table></div><p class='m'>hodacloud.com</p></div><script>%s</script></body></html>"
+                % (PAGE_CSS, html.escape(FILES_ROOT), html.escape(rel), "".join(rows) or "<tr><td class='m'>empty</td></tr>", PAGE_JS))
+        self.reply(200, page, "text/html; charset=utf-8")
+
+    # ---------- upload ----------
+    def do_PUT(self):
+        g = self.gate(("key", "signed-PUT"))
+        if not g:
+            return
+        kind, rel, q, full = g
+        if not rel or os.path.isdir(full):
+            self.drain()
+            return self.fail(400, "destination must be a file path")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        tmp = "%s.part-%d" % (full, os.getpid() ^ threading.get_ident())
+        size = 0
+        try:
+            with open(tmp, "wb") as f:
+                for chunk in body_chunks(self):
+                    f.write(chunk)
+                    size += len(chunk)
+            os.replace(tmp, full)
+        except Exception as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            self.close_connection = True
+            return self.fail(500, "upload failed: %s" % e)
+        audit(self.client_ip(), "files:upload", {"path": full, "size": size, "via": kind})
+        self.reply(201, {"ok": True, "path": full, "size": size})
+
+    # ---------- delete / mkdir ----------
+    def do_DELETE(self):
+        g = self.gate(("key",))
+        if not g:
+            return
+        kind, rel, q, full = g
+        if not rel:
+            return self.fail(400, "refusing to delete the root")
+        try:
+            if os.path.isdir(full) and not os.path.islink(full):
+                if q.get("recursive"):
+                    shutil.rmtree(full)
+                else:
+                    os.rmdir(full)
+            elif os.path.lexists(full):
+                os.remove(full)
+            else:
+                return self.fail(404, "not found")
+        except OSError as e:
+            return self.fail(400, str(e))
+        audit(self.client_ip(), "files:delete", {"path": full})
+        self.reply(200, {"ok": True, "deleted": full})
+
+    def do_POST(self):
+        g = self.gate(("key",))
+        if not g:
+            return
+        kind, rel, q, full = g
+        self.drain()
+        if not q.get("mkdir"):
+            return self.fail(400, "use PUT to upload, POST ?mkdir=1 to create a folder")
+        os.makedirs(full, exist_ok=True)
+        self.reply(201, {"ok": True, "created": full})
+
+
 def main():
-    if not TOKEN or len(TOKEN) < 16:
-        sys.stderr.write("MCP_TOKEN is missing or too short (min 16 chars)\n")
+    mode = sys.argv[1] if len(sys.argv) > 1 else "mcp"
+    if mode == "files":
+        token, host, port, handler = FILES_TOKEN, FILES_HOST, FILES_PORT, FilesHandler
+    else:
+        token, host, port, handler = MCP_TOKEN, MCP_HOST, MCP_PORT, MCPHandler
+    if not token or len(token) < 16:
+        sys.stderr.write("%s token is missing or too short (min 16 chars)\n" % mode)
         sys.exit(1)
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv = ThreadingHTTPServer((host, port), handler)
     srv.daemon_threads = True
-    print("hodacloud mcp-terminal %s listening on %s:%d" % (VERSION, HOST, PORT), flush=True)
+    print("hodacloud mcp-terminal %s [%s] listening on %s:%d" % (VERSION, mode, host, port), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -643,7 +1064,7 @@ if __name__ == "__main__":
     main()
 MCP_PY_EOF
 
-cat > "$INSTALL_DIR/tmux.conf" <<'EOF'
+  cat > "$INSTALL_DIR/tmux.conf" <<'EOF'
 set -g default-shell /bin/bash
 set -g default-terminal "screen-256color"
 set -g history-limit 50000
@@ -652,115 +1073,69 @@ set -g status-style "bg=colour24,fg=white"
 set -g status-right " AI live terminal | hodacloud.com "
 set -g status-right-length 60
 EOF
-ok "Server files created"
-
-# -------------------------------
-# Step 5: Create API key & .env file
-# -------------------------------
-step 5 "Creating API key..."
-MCP_TOKEN=""
-if [ -f "$ENV_FILE" ]; then
-  MCP_TOKEN=$(grep '^MCP_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
-fi
-if [ -n "$MCP_TOKEN" ]; then
-  ok "Existing API key kept (rotate with: mcp-terminal rotate-key)"
-else
-  MCP_TOKEN=$(openssl rand -hex 32)
-  ok "New API key generated"
-fi
-
-cat > "$ENV_FILE" <<EOF
-MCP_TOKEN=$MCP_TOKEN
-MCP_HOST=$MCP_HOST
-MCP_PORT=$MCP_PORT
-MCP_DOMAIN=$DOMAIN
-MCP_PUBLIC_BASE=$PUBLIC_BASE
-MCP_DEFAULT_CWD=/root
-MCP_LOG_FILE=/var/log/mcp-terminal.log
-MCP_TMUX_CONF=$INSTALL_DIR/tmux.conf
-EOF
-chmod 600 "$ENV_FILE"
-touch /var/log/mcp-terminal.log
-chmod 600 /var/log/mcp-terminal.log
-ok ".env file created"
-
-# -------------------------------
-# Step 6: Create management command
-# -------------------------------
-step 6 "Creating 'mcp-terminal' management command..."
-cat > /usr/local/bin/mcp-terminal <<'CLI_EOF'
-#!/bin/bash
-# MCP Terminal management command - hodacloud.com
-ENV_FILE=/opt/mcp-terminal/.env
-if [ ! -f "$ENV_FILE" ]; then echo "mcp-terminal is not installed"; exit 1; fi
-set -a; . "$ENV_FILE"; set +a
-NAME="server-$(hostname -s | tr -c 'A-Za-z0-9_\n-' '-')"
-URL="$MCP_PUBLIC_BASE/$MCP_TOKEN/mcp"
-
-show_info() {
-  echo -e "\n\033[1;35m=========== MCP Terminal ===========\033[0m"
-  echo -e "\033[1;33mMCP URL (key included):\033[0m\n  $URL"
-  echo -e "\033[1;33mAPI Key:\033[0m\n  $MCP_TOKEN"
-  echo -e "\033[1;33mOr header auth:\033[0m\n  URL: $MCP_PUBLIC_BASE/mcp\n  Header: Authorization: Bearer $MCP_TOKEN"
-  echo -e "\n\033[1;36m▶ Claude Code:\033[0m"
-  echo "  claude mcp add --transport http $NAME $URL"
-  echo -e "\n\033[1;36m▶ Claude.ai / Claude Desktop / ChatGPT:\033[0m"
-  echo "  Settings → Connectors → Add custom connector → paste the MCP URL"
-  echo -e "\n\033[1;36m▶ Cursor / Windsurf / VS Code (mcp.json):\033[0m"
-  echo "  { \"mcpServers\": { \"$NAME\": { \"url\": \"$URL\" } } }"
-  echo -e "\n\033[1;36m▶ Gemini CLI (~/.gemini/settings.json):\033[0m"
-  echo "  { \"mcpServers\": { \"$NAME\": { \"httpUrl\": \"$URL\" } } }"
-  echo -e "\n\033[1;36m▶ Watch the AI live on this server:\033[0m"
-  echo "  mcp-terminal watch        (detach: Ctrl+b then d)"
-  echo "  mcp-terminal logs         (every command the AI runs)"
-  echo -e "\n\033[1;31mKeep this key secret: anyone with it has root access to this server.\033[0m\n"
+  touch "$LOG_FILE"; chmod 600 "$LOG_FILE"
+  set_env MCP_LOG_FILE "$LOG_FILE"
+  set_env MCP_TMUX_CONF "$INSTALL_DIR/tmux.conf"
+  [ -n "$(get_env MCP_DEFAULT_CWD)" ] || set_env MCP_DEFAULT_CWD /root
+  ok "Server files written to $INSTALL_DIR"
 }
 
-case "$1" in
-  ""|info) show_info ;;
-  key) echo "$MCP_TOKEN" ;;
-  url) echo "$URL" ;;
-  watch)
-    S=${2:-main}
-    if tmux has-session -t "=$S" 2>/dev/null; then exec tmux attach -t "=$S"
-    else exec tmux -f "$MCP_TMUX_CONF" new-session -s "$S"; fi ;;
-  sessions) tmux list-sessions 2>/dev/null || echo "no sessions" ;;
-  logs) tail -n "${2:-50}" -f "$MCP_LOG_FILE" ;;
-  status) systemctl status mcp-terminal --no-pager ;;
-  restart) systemctl restart mcp-terminal && echo "restarted" ;;
-  stop) systemctl stop mcp-terminal && echo "stopped (AI access disabled)" ;;
-  start) systemctl start mcp-terminal && echo "started" ;;
-  rotate-key)
-    NEW=$(openssl rand -hex 32)
-    sed -i "s/^MCP_TOKEN=.*/MCP_TOKEN=$NEW/" "$ENV_FILE"
-    systemctl restart mcp-terminal
-    echo "API key rotated. Old key no longer works."
-    exec "$0" info ;;
-  uninstall)
-    read -p "Remove MCP Terminal completely? (y/n): " C
-    [ "$C" = "y" ] || exit 0
-    systemctl disable --now mcp-terminal 2>/dev/null || true
-    rm -f /etc/systemd/system/mcp-terminal.service
-    systemctl daemon-reload
-    rm -f /etc/nginx/sites-enabled/mcp-terminal /etc/nginx/sites-available/mcp-terminal /etc/nginx/conf.d/mcp-terminal.conf
-    if command -v nginx >/dev/null; then nginx -t 2>/dev/null && systemctl reload nginx || true; fi
-    rm -rf /opt/mcp-terminal
-    rm -f /usr/local/bin/mcp-terminal
-    echo "MCP Terminal removed (log kept at /var/log/mcp-terminal.log)" ;;
-  *)
-    echo "Usage: mcp-terminal [info|key|url|watch [session]|sessions|logs [n]|status|start|stop|restart|rotate-key|uninstall]" ;;
-esac
-CLI_EOF
-chmod +x /usr/local/bin/mcp-terminal
-ok "Command 'mcp-terminal' installed"
+install_cli() {
+  local src tmp
+  src=$(readlink -f "$0" 2>/dev/null)
+  [ "$src" = "$CLI" ] && return 0   # running from the installed command itself
+  tmp=$(mktemp)
+  if [ -f "$0" ] && [[ "$0" != /dev/fd/* ]] && [[ "$0" != /proc/* ]]; then
+    cp "$0" "$tmp"
+  elif ! curl -fsSL "$SELF_URL" -o "$tmp"; then
+    rm -f "$tmp"; warn "Could not install the 'mcp-terminal' command"; return 0
+  fi
+  chmod 755 "$tmp"; mv -f "$tmp" "$CLI"
+  ok "Command 'mcp-terminal' installed (run it any time to open this menu)"
+}
 
 # -------------------------------
-# Step 7: Create and start systemd service
+# domain / public address
 # -------------------------------
-step 7 "Creating systemd service..."
-cat > /etc/systemd/system/$SERVICE_NAME.service <<EOF
+ask_domain() {
+  local cur; cur=$(domain)
+  if [ -f "$ENV_FILE" ] && grep -q '^MCP_DOMAIN=' "$ENV_FILE" && any_installed; then
+    if [ -n "$cur" ]; then echo "Current domain: $cur"; else echo "Current mode: server IP without SSL ($(get_env PUBLIC_HOST))"; fi
+    read -rp "Keep it? (Y/n): " k
+    [[ "$k" =~ ^[Nn]$ ]] || return 0
+  fi
+  step "Domain"
+  echo "A domain/subdomain with SSL is recommended (required for Claude.ai / ChatGPT connectors)."
+  echo "Leave it empty to use the server IP without SSL (works for Claude Code, Cursor, curl, ...)."
+  read -rp "Enter your domain (example: mcp.example.com): " d
+  d=$(echo "$d" | sed -e 's#^https\?://##' -e 's#/.*$##' | tr -d ' ')
+  set_env MCP_DOMAIN "$d"
+  if [ -z "$d" ]; then
+    local ip; ip=$(curl -s4 --max-time 8 https://api.ipify.org || true)
+    [ -z "$ip" ] && ip=$(hostname -I | awk '{print $1}')
+    set_env PUBLIC_HOST "$ip"
+    warn "No domain: traffic will NOT be encrypted. Use a domain for production."
+  else
+    ok "Domain: $d (HTTPS + Nginx)"
+  fi
+}
+
+ask_port() { # $1 var name, $2 default
+  local cur p; cur=$(get_env "$1"); [ -z "$cur" ] && cur=$2
+  if [ -n "$(domain)" ]; then set_env "$1" "$cur"; return; fi
+  read -rp "Port for $3 [$cur]: " p
+  p=${p:-$cur}
+  [[ "$p" =~ ^[0-9]+$ ]] || p=$cur
+  set_env "$1" "$p"
+}
+
+# -------------------------------
+# systemd
+# -------------------------------
+write_unit() { # $1 service, $2 mode, $3 description
+  cat > "/etc/systemd/system/$1.service" <<EOF
 [Unit]
-Description=MCP Terminal - AI live terminal access (hodacloud.com)
+Description=$3 (hodacloud.com)
 After=network-online.target
 Wants=network-online.target
 
@@ -770,7 +1145,7 @@ User=root
 EnvironmentFile=$ENV_FILE
 Environment=HOME=/root SHELL=/bin/bash LANG=C.UTF-8 PYTHONUNBUFFERED=1
 WorkingDirectory=/root
-ExecStart=/usr/bin/env python3 $INSTALL_DIR/mcp_terminal.py
+ExecStart=/usr/bin/env python3 $INSTALL_DIR/mcp_terminal.py $2
 Restart=always
 RestartSec=3
 KillMode=process
@@ -778,148 +1153,391 @@ KillMode=process
 [Install]
 WantedBy=multi-user.target
 EOF
+  systemctl daemon-reload
+}
 
-systemctl daemon-reload
-systemctl enable $SERVICE_NAME > /dev/null 2>&1
-systemctl restart $SERVICE_NAME
-sleep 2
-if curl -fs "http://127.0.0.1:$MCP_PORT/health" > /dev/null; then
-  ok "MCP Terminal service is running on port $MCP_PORT"
-else
-  err "Service did not start. Check: journalctl -u $SERVICE_NAME -n 50"
-  exit 1
-fi
+start_and_check() { # $1 service
+  systemctl enable "$1" > /dev/null 2>&1
+  systemctl restart "$1"
+  sleep 2
+  if curl -fs --max-time 5 "http://127.0.0.1:$(svc_port "$1")/health" > /dev/null; then
+    ok "$(svc_label "$1") is running on port $(svc_port "$1")"
+  else
+    err "$1 did not start. Check: journalctl -u $1 -n 50"
+  fi
+}
+
+refresh_hosts() {
+  local h=0.0.0.0
+  [ -n "$(domain)" ] && h=127.0.0.1
+  set_env MCP_HOST $h
+  set_env FILES_HOST $h
+  if is_installed mcp-files; then set_env FILES_PUBLIC_BASE "$(public_base mcp-files)"; else del_env FILES_PUBLIC_BASE; fi
+  if is_installed mcp-terminal; then set_env MCP_PUBLIC_BASE "$(public_base mcp-terminal)"; fi
+}
+
+install_mcp() {
+  title "── Installing MCP Terminal ──"
+  ask_port MCP_PORT 8765 "MCP Terminal"
+  if [ -z "$(get_env MCP_TOKEN)" ]; then set_env MCP_TOKEN "$(new_key)"; ok "New MCP key generated"
+  else ok "Existing MCP key kept"; fi
+  write_unit mcp-terminal mcp "MCP Terminal - AI live terminal access"
+}
+
+install_files() {
+  title "── Installing File Transfer ──"
+  ask_port FILES_PORT 8766 "File Transfer"
+  local root; root=$(get_env FILES_ROOT); [ -z "$root" ] && root=/
+  read -rp "Folder that File Transfer can access [$root]: " r
+  r=${r:-$root}
+  mkdir -p "$r"
+  set_env FILES_ROOT "$r"
+  if [ -z "$(get_env FILES_TOKEN)" ]; then set_env FILES_TOKEN "$(new_key)"; ok "New File Transfer key generated"
+  else ok "Existing File Transfer key kept"; fi
+  write_unit mcp-files files "MCP Terminal - File Transfer"
+}
 
 # -------------------------------
-# Step 8: Nginx + SSL (only with domain)
+# nginx + ssl
 # -------------------------------
-if [ -n "$DOMAIN" ]; then
-  step 8 "Installing Nginx and Certbot..."
-  if [ "$PKG" = "apt" ]; then
-    apt-get install -y nginx certbot
-  else
-    $PKG install -y epel-release 2>/dev/null || true
-    $PKG install -y nginx certbot
-  fi
-  systemctl enable nginx > /dev/null 2>&1 || true
+nginx_conf_path() {
+  if [ -d /etc/nginx/sites-available ]; then echo /etc/nginx/sites-available/mcp-terminal
+  else echo /etc/nginx/conf.d/mcp-terminal.conf; fi
+}
 
-  # Port 80 must be served by nginx for the SSL challenge
-  if lsof -i:80 -sTCP:LISTEN &>/dev/null && ! lsof -i:80 -sTCP:LISTEN | grep -q nginx; then
-    PID=$(lsof -ti:80 -sTCP:LISTEN | head -1)
-    PNAME=$(ps -p "$PID" -o comm= 2>/dev/null || true)
-    err "Port 80 is in use by $PNAME (PID: $PID)"
-    read -p "Do you want to stop this process? (y/n): " CHOICE
-    if [[ "$CHOICE" == "y" ]]; then
-      kill "$PID" || true
-      sleep 2
-      ok "Process stopped"
-    else
-      err "Port 80 must be free (or served by nginx) to continue."
-      exit 1
-    fi
-  fi
+remove_nginx_conf() {
+  rm -f /etc/nginx/sites-enabled/mcp-terminal /etc/nginx/sites-available/mcp-terminal /etc/nginx/conf.d/mcp-terminal.conf
+  if command -v nginx > /dev/null && nginx -t > /dev/null 2>&1; then systemctl reload nginx; fi
+}
 
-  if [ -d /etc/nginx/sites-available ]; then
-    NGINX_CONF=/etc/nginx/sites-available/mcp-terminal
-    NGINX_LINK=/etc/nginx/sites-enabled/mcp-terminal
-  else
-    NGINX_CONF=/etc/nginx/conf.d/mcp-terminal.conf
-    NGINX_LINK=""
-  fi
+link_nginx() {
+  local c; c=$(nginx_conf_path)
+  [ -d /etc/nginx/sites-enabled ] && ln -sf "$c" /etc/nginx/sites-enabled/mcp-terminal
+}
+
+obtain_cert() {
+  local d; d=$(domain)
+  [ -f "/etc/letsencrypt/live/$d/fullchain.pem" ] && { ok "Certificate for $d already exists"; return 0; }
+  step "Obtaining SSL certificate with Certbot..."
   mkdir -p /var/www/certbot
-
-  # Temporary HTTP-only config for the certificate challenge
-  cat > "$NGINX_CONF" <<EOF
+  cat > "$(nginx_conf_path)" <<EOF
 server {
     listen 80;
-    server_name $DOMAIN;
+    server_name $d;
     location /.well-known/acme-challenge/ { root /var/www/certbot; }
     location / { return 404; }
 }
 EOF
-  [ -n "$NGINX_LINK" ] && ln -sf "$NGINX_CONF" "$NGINX_LINK"
-  nginx -t && (systemctl restart nginx)
-  ok "Nginx installed"
-
-  step 9 "Obtaining SSL certificate with Certbot..."
-  if [ -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]; then
-    ok "Certificate for $DOMAIN already exists"
+  link_nginx
+  nginx -t && systemctl restart nginx
+  read -rp "Enter your email for Certbot (can be empty): " EMAIL
+  if [ -z "$EMAIL" ]; then
+    certbot certonly --webroot -w /var/www/certbot -d "$d" --non-interactive --agree-tos --register-unsafely-without-email
   else
-    read -p "Enter your email for Certbot (can be empty): " EMAIL
-    if [ -z "$EMAIL" ]; then
-      certbot certonly --webroot -w /var/www/certbot -d "$DOMAIN" --non-interactive --agree-tos --register-unsafely-without-email
-    else
-      certbot certonly --webroot -w /var/www/certbot -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL"
-    fi
-    ok "SSL certificate issued"
+    certbot certonly --webroot -w /var/www/certbot -d "$d" --non-interactive --agree-tos -m "$EMAIL"
   fi
+  if [ -f "/etc/letsencrypt/live/$d/fullchain.pem" ]; then ok "SSL certificate issued"
+  else err "Certbot failed. Is the domain pointed to this server (DNS only) and port 80 open?"; return 1; fi
+  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+  printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+  chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+}
 
-  step 10 "Configuring Nginx reverse proxy..."
-  cat > "$NGINX_CONF" <<EOF
+setup_nginx() {
+  local d; d=$(domain)
+  [ -z "$d" ] && return 0
+  step "Configuring Nginx + SSL for $d..."
+  if ! command -v nginx > /dev/null || ! command -v certbot > /dev/null; then
+    [ "$PKG" != "apt" ] && $PKG install -y epel-release 2>/dev/null
+    pkg_install nginx certbot || { err "Could not install nginx/certbot"; return 1; }
+  fi
+  systemctl enable nginx > /dev/null 2>&1
+  if lsof -i:80 -sTCP:LISTEN &>/dev/null && ! lsof -i:80 -sTCP:LISTEN | grep -q nginx; then
+    local PID; PID=$(lsof -ti:80 -sTCP:LISTEN | head -1)
+    err "Port 80 is in use by $(ps -p "$PID" -o comm= 2>/dev/null) (PID: $PID)"
+    read -rp "Do you want to stop this process? (y/n): " CHOICE
+    if [[ "$CHOICE" == "y" ]]; then kill "$PID"; sleep 2; ok "Process stopped"
+    else err "Port 80 must be free (or served by nginx)."; return 1; fi
+  fi
+  obtain_cert || return 1
+  write_nginx_conf
+}
+
+write_nginx_conf() {
+  local d; d=$(domain)
+  [ -z "$d" ] && return 0
+  [ -f "/etc/letsencrypt/live/$d/fullchain.pem" ] || return 0
+  if ! any_installed; then remove_nginx_conf; return 0; fi
+  local files_loc="" mcp_loc="    location / { return 404; }"
+  if is_installed mcp-files; then
+    files_loc="    location /files/ {
+        proxy_pass http://127.0.0.1:$(get_env FILES_PORT);
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header Connection \"\";
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3700s;
+        proxy_send_timeout 3700s;
+    }"
+  fi
+  if is_installed mcp-terminal; then
+    mcp_loc="    location / {
+        proxy_pass http://127.0.0.1:$(get_env MCP_PORT);
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Connection \"\";
+        client_max_body_size 50M;
+        proxy_buffering off;
+        proxy_read_timeout 3700s;
+        proxy_send_timeout 3700s;
+    }"
+  fi
+  cat > "$(nginx_conf_path)" <<EOF
 server {
     listen 80;
-    server_name $DOMAIN;
+    server_name $d;
     location /.well-known/acme-challenge/ { root /var/www/certbot; }
     location / { return 301 https://\$host\$request_uri; }
 }
 
 server {
     listen 443 ssl;
-    server_name $DOMAIN;
+    server_name $d;
 
-    ssl_certificate     /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/$d/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$d/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
-    # the API key is part of the URL -> never write it to access logs
+    # keys are part of the URLs -> never write them to access logs
     access_log off;
-    client_max_body_size 25M;
 
-    location / {
-        proxy_pass http://127.0.0.1:$MCP_PORT;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header Connection "";
-        proxy_buffering off;
-        proxy_read_timeout 3700s;
-        proxy_send_timeout 3700s;
-    }
+$files_loc
+$mcp_loc
 }
 EOF
-  nginx -t && systemctl reload nginx
-  # reload nginx after automatic certificate renewals
-  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-  printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
-  chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
-  ok "Nginx configured with SSL"
-fi
+  link_nginx
+  if nginx -t > /dev/null 2>&1; then systemctl reload nginx; ok "Nginx configured"
+  else nginx -t; err "Nginx config test failed"; fi
+}
+
+open_firewall() {
+  local ports=""
+  if [ -n "$(domain)" ]; then ports="80 443"
+  else for s in $ALL_SERVICES; do is_installed "$s" && ports="$ports $(svc_port "$s")"; done; fi
+  if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
+    for p in $ports; do ufw allow "$p/tcp" > /dev/null; done; ok "UFW: opened$ports"
+  elif command -v firewall-cmd &> /dev/null && firewall-cmd --state &> /dev/null; then
+    for p in $ports; do firewall-cmd --permanent --add-port="$p/tcp" > /dev/null; done
+    firewall-cmd --reload > /dev/null; ok "firewalld: opened$ports"
+  fi
+}
 
 # -------------------------------
-# Firewall
+# info
 # -------------------------------
-if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-  if [ -n "$DOMAIN" ]; then ufw allow 80/tcp > /dev/null; ufw allow 443/tcp > /dev/null
-  else ufw allow "$MCP_PORT/tcp" > /dev/null; fi
-  ok "UFW firewall rules added"
-elif command -v firewall-cmd &> /dev/null && firewall-cmd --state &> /dev/null; then
-  if [ -n "$DOMAIN" ]; then firewall-cmd --permanent --add-service=http --add-service=https > /dev/null
-  else firewall-cmd --permanent --add-port="$MCP_PORT/tcp" > /dev/null; fi
-  firewall-cmd --reload > /dev/null
-  ok "firewalld rules added"
-fi
+show_info() {
+  if ! any_installed; then warn "Nothing is installed yet."; return; fi
+  local name; name="server-$(hostname -s | tr -c 'A-Za-z0-9_\n-' '-')"
+  if is_installed mcp-terminal; then
+    local key url; key=$(get_env MCP_TOKEN); url="$(public_base mcp-terminal)/$key/mcp"
+    title "=========== MCP Terminal [$(svc_state mcp-terminal)\033[1;35m] ==========="
+    echo -e "\033[1;33mMCP URL (key included):\033[0m\n  $url"
+    echo -e "\033[1;33mMCP Key:\033[0m\n  $key"
+    echo -e "\033[1;33mOr header auth:\033[0m  URL $(public_base mcp-terminal)/mcp  +  Authorization: Bearer $key"
+    echo -e "\033[1;36m▶ Claude Code:\033[0m  claude mcp add --transport http $name $url"
+    echo -e "\033[1;36m▶ Claude.ai / ChatGPT:\033[0m  Settings → Connectors → Add custom connector → paste the MCP URL"
+    echo -e "\033[1;36m▶ Cursor / VS Code:\033[0m  { \"mcpServers\": { \"$name\": { \"url\": \"$url\" } } }"
+    echo -e "\033[1;36m▶ Gemini CLI:\033[0m  { \"mcpServers\": { \"$name\": { \"httpUrl\": \"$url\" } } }"
+    echo -e "\033[1;36m▶ Watch the AI live:\033[0m  mcp-terminal watch    |   command log: mcp-terminal logs"
+  fi
+  if is_installed mcp-files; then
+    local fkey fb root; fkey=$(get_env FILES_TOKEN); fb="$(public_base mcp-files)/files/$fkey"; root=$(get_env FILES_ROOT)
+    title "=========== File Transfer [$(svc_state mcp-files)\033[1;35m] ==========="
+    echo -e "\033[1;33mFiles Key:\033[0m\n  $fkey"
+    echo -e "\033[1;33mWeb file manager (browser, upload/download):\033[0m\n  $fb/"
+    echo -e "\033[1;33mRoot folder:\033[0m $root   (paths below are relative to it)"
+    echo -e "\033[1;36m▶ Download:\033[0m  curl -O $fb/root/backup.zip"
+    echo -e "\033[1;36m▶ Upload:\033[0m    curl -T ./backup.zip $fb/root/backup.zip"
+    echo -e "\033[1;36m▶ List:\033[0m      curl $fb/root/"
+    echo -e "\033[1;36m▶ AI:\033[0m        MCP tools share_file / upload_link create temporary links automatically"
+  fi
+  local d; d=$(domain)
+  if [ -n "$d" ] && [ -f "/etc/letsencrypt/live/$d/fullchain.pem" ]; then
+    echo -e "\n\033[1;33mSSL:\033[0m $(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$d/fullchain.pem" | cut -d= -f2)"
+  fi
+  echo -e "\n\033[1;31mKeep these keys secret: they give full root access to this server.\033[0m"
+}
 
 # -------------------------------
-# Finish
+# menu actions
 # -------------------------------
-if curl -fs --max-time 10 "$PUBLIC_BASE/health" > /dev/null 2>&1; then
-  ok "Public endpoint reachable: $PUBLIC_BASE"
-else
-  echo -e "\033[1;33m⚠ Could not reach $PUBLIC_BASE/health from this server (check DNS / firewall / cloud security group).\033[0m"
-fi
+pick_service() { # $1 prompt, $2 "only-installed" ; sets PICK to list of services
+  PICK=""
+  echo "  1) $(svc_label mcp-terminal)   [$(svc_state mcp-terminal)]"
+  echo "  2) $(svc_label mcp-files)   [$(svc_state mcp-files)]"
+  echo "  3) Both"
+  echo "  0) Back"
+  read -rp "$1: " c
+  case "$c" in
+    1) PICK="mcp-terminal" ;;
+    2) PICK="mcp-files" ;;
+    3) PICK="mcp-terminal mcp-files" ;;
+    *) PICK="" ;;
+  esac
+  if [ "$2" = "only-installed" ]; then
+    local out=""
+    for s in $PICK; do if is_installed "$s"; then out="$out $s"; else warn "$(svc_label "$s") is not installed"; fi; done
+    PICK=$out
+  fi
+}
 
-echo -e "\n\033[1;35m✅ MCP Terminal installation completed successfully!\033[0m"
-/usr/local/bin/mcp-terminal info
-echo -e "\033[1;35mAuthor: hodacloud.com!\033[0m"
+action_install() {
+  title "1) Install services"
+  pick_service "Which services do you want to install"
+  [ -z "$PICK" ] && return
+  install_requirements || return
+  ask_domain
+  write_server_files
+  for s in $PICK; do
+    if [ "$s" = "mcp-terminal" ]; then install_mcp; else install_files; fi
+  done
+  refresh_hosts
+  setup_nginx
+  for s in $ALL_SERVICES; do is_installed "$s" && start_and_check "$s"; done
+  open_firewall
+  install_cli
+  echo -e "\n\033[1;35m✅ Installation completed successfully!\033[0m"
+  show_info
+}
+
+action_rotate() {
+  title "2) Change keys"
+  pick_service "Which key do you want to change" only-installed
+  [ -z "$PICK" ] && return
+  for s in $PICK; do
+    if [ "$s" = "mcp-terminal" ]; then set_env MCP_TOKEN "$(new_key)"; else set_env FILES_TOKEN "$(new_key)"; fi
+    ok "New key generated for $(svc_label "$s")"
+  done
+  for s in $ALL_SERVICES; do is_installed "$s" && systemctl is-active --quiet "$s" && systemctl restart "$s"; done
+  ok "Old keys no longer work"
+  show_info
+}
+
+action_toggle() {
+  title "3) Enable / Disable a service"
+  pick_service "Which service" only-installed
+  [ -z "$PICK" ] && return
+  for s in $PICK; do
+    if systemctl is-active --quiet "$s"; then
+      systemctl disable --now "$s" > /dev/null 2>&1; warn "$(svc_label "$s") disabled"
+    else
+      systemctl enable --now "$s" > /dev/null 2>&1; ok "$(svc_label "$s") enabled"
+    fi
+  done
+}
+
+action_remove() {
+  title "4) Remove a service"
+  pick_service "Which service do you want to remove" only-installed
+  [ -z "$PICK" ] && return
+  read -rp "Remove:$PICK ? (y/n): " c
+  [ "$c" = "y" ] || return
+  for s in $PICK; do
+    systemctl disable --now "$s" > /dev/null 2>&1
+    rm -f "/etc/systemd/system/$s.service"
+    if [ "$s" = "mcp-terminal" ]; then del_env MCP_TOKEN; tmux kill-server 2>/dev/null
+    else del_env FILES_TOKEN; del_env FILES_PUBLIC_BASE; fi
+    ok "$(svc_label "$s") removed"
+  done
+  systemctl daemon-reload
+  refresh_hosts
+  is_installed mcp-terminal && systemctl is-active --quiet mcp-terminal && systemctl restart mcp-terminal
+  write_nginx_conf
+  if ! any_installed; then
+    remove_nginx_conf
+    read -rp "Nothing is installed anymore. Also remove all files and the 'mcp-terminal' command? (y/n): " c
+    if [ "$c" = "y" ]; then
+      rm -rf "$INSTALL_DIR"; rm -f "$CLI"
+      ok "All files removed (log kept at $LOG_FILE). Bye!"
+      exit 0
+    fi
+  fi
+}
+
+action_renew() {
+  title "6) Renew SSL certificate"
+  local d; d=$(domain)
+  if [ -z "$d" ]; then warn "No domain is configured (running on server IP without SSL)."; return; fi
+  if [ ! -f "/etc/letsencrypt/live/$d/fullchain.pem" ]; then
+    warn "No certificate found for $d - requesting a new one"
+    detect_pkg; setup_nginx; return
+  fi
+  echo "Current certificate expires: $(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$d/fullchain.pem" | cut -d= -f2)"
+  read -rp "Force renewal now even if not due? (y/N): " f
+  if [[ "$f" =~ ^[Yy]$ ]]; then certbot renew --cert-name "$d" --force-renewal
+  else certbot renew --cert-name "$d"; fi
+  nginx -t > /dev/null 2>&1 && systemctl reload nginx
+  echo "New expiry: $(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$d/fullchain.pem" | cut -d= -f2)"
+}
+
+menu() {
+  while true; do
+    clear 2>/dev/null
+    echo -e "\033[1;35m====================================================\033[0m"
+    echo -e "\033[1;35m   MCP Terminal v$VERSION  |  hodacloud.com\033[0m"
+    echo -e "\033[1;35m====================================================\033[0m"
+    echo -e "  MCP Terminal  : $(svc_state mcp-terminal)"
+    echo -e "  File Transfer : $(svc_state mcp-files)"
+    local d; d=$(domain)
+    if [ -n "$d" ]; then echo "  Domain        : $d"
+    elif [ -n "$(get_env PUBLIC_HOST)" ]; then echo "  Address       : $(get_env PUBLIC_HOST) (no SSL)"; fi
+    echo
+    echo "  1) Install services (MCP Terminal / File Transfer)"
+    echo "  2) Change keys"
+    echo "  3) Enable / Disable a service"
+    echo "  4) Remove a service"
+    echo "  5) Show keys & connection info"
+    echo "  6) Renew SSL certificate"
+    echo "  0) Exit"
+    echo
+    read -rp "Select an option: " opt
+    case "$opt" in
+      1) action_install; pause ;;
+      2) action_rotate; pause ;;
+      3) action_toggle; pause ;;
+      4) action_remove; pause ;;
+      5) show_info; pause ;;
+      6) action_renew; pause ;;
+      0|q|exit) echo -e "\033[1;35mAuthor: hodacloud.com\033[0m"; exit 0 ;;
+    esac
+  done
+}
+
+main() {
+  if [ "$EUID" -ne 0 ]; then err "Please run this script as root (sudo)."; exit 1; fi
+  detect_pkg
+  migrate_config
+  case "$1" in
+    ""|menu) menu ;;
+    info|keys) show_info ;;
+    watch)
+      S=${2:-main}
+      if tmux has-session -t "=$S" 2>/dev/null; then exec tmux attach -t "=$S"
+      else exec tmux -f "$INSTALL_DIR/tmux.conf" new-session -s "$S"; fi ;;
+    sessions) tmux list-sessions 2>/dev/null || echo "no sessions" ;;
+    logs) tail -n "${2:-50}" -f "$LOG_FILE" ;;
+    status) for s in $ALL_SERVICES; do echo -e "$(svc_label "$s"): $(svc_state "$s")"; done ;;
+    restart) for s in $ALL_SERVICES; do is_installed "$s" && systemctl restart "$s"; done; echo "restarted" ;;
+    version|-v|--version) echo "mcp-terminal $VERSION" ;;
+    *) echo "Usage: mcp-terminal [menu|info|watch [session]|sessions|logs [n]|status|restart|version]" ;;
+  esac
+}
+
+main "$@"
